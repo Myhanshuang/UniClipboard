@@ -164,7 +164,7 @@ def deliver(db, job, now):
         try:
             result = api("operations/" + quote(operation, safe=""))
         except APIError as error:
-            if error.status != 404:
+            if error.status not in (404, 410):
                 raise
             result = {}
         target = next((t for t in result.get("targets", [])
@@ -200,12 +200,17 @@ def tick(db):
     for peer, info in peers.items():
         online = info.get("connected", False)
         relay = any(b.get("relay_route_ready") for b in info.get("bindings", []))
+        previous = db.execute("SELECT online FROM peer_presence WHERE peer=?", (peer,)).fetchone()
+        reconnected = previous == (0,) and online
+        if previous != (int(online),):
+            with db:
+                db.execute("INSERT OR REPLACE INTO peer_presence VALUES(?,?)", (peer, int(online)))
         if not online and not relay:
             continue
         rows = db.execute("""SELECT item,peer,attempt,operation FROM jobs JOIN items ON id=item
                 WHERE peer=? AND state NOT IN ('remote_received','remote_discarded')
                 AND (due<=? OR (state='relay_stored' AND ?))
-                ORDER BY created,item LIMIT 1""", (peer, now, online)).fetchall()
+                ORDER BY created,item LIMIT 1""", (peer, now, reconnected)).fetchall()
         for job in rows:
             try:
                 with db:
@@ -223,6 +228,7 @@ def open_queue(path):
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,source TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS peer_presence(peer TEXT PRIMARY KEY,online INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS fingerprints(id TEXT PRIMARY KEY,digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS compact_revision(revision INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS payloads(event TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,current TEXT NOT NULL);

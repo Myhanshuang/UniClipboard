@@ -1,0 +1,20 @@
+--- tailcat.go
++++ tailcat.go
+@@ -1498,3 +1498,14 @@ func (b *locoBackend) onEngineStatus
+-	for _, ep := range st.LocalAddrs {
+-		eps = append(eps, ep.Addr)
+-	}
++	hubIPs := strings.Fields(envknob.String("UNIC_HUB_ENDPOINT_IPS"))
++	for _, ep := range st.LocalAddrs {
++		eps = append(eps, ep.Addr)
++		// A cloud NAT or separate host VPN can expose this bound UDP port
++		// at an address not listed on the local interfaces.
++		if ep.Type == tailcfg.EndpointLocal && ep.Addr.Addr().Is4() && ep.Addr.Port() != 0 {
++			for _, raw := range hubIPs {
++				ip, err := netip.ParseAddr(raw)
++				if err == nil && ip.Is4() && ip.IsGlobalUnicast() {
++					eps = append(eps, netip.AddrPortFrom(ip, ep.Addr.Port()))
++				}
++			}
++		}
++	}

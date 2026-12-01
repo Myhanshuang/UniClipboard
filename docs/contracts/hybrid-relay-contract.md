@@ -6,6 +6,8 @@
 
 本文定义 `unic` 混合同步传输（P2P 在线直连优先 + E2EE 临时中转 0 等待回退——普通路径走 Direct-to-S3、在线短文本走 [Online Short-Text E2EE Inline Fast Path](#online-short-text-e2ee-inline-fast-path-single-chunk-text) + 大载荷统一分块 P2P 接力续传）的密码学格式、Hyper Relay 控制/数据面 API、P2P 接力控制帧、Engine 调度与资源边界。
 
+Huawei 中心节点可选设 `UNIC_HUB_RELAY_FILES=1`。包含文件且总大小至少 1 MiB 时，有可用中转路由并满足额度的目标从 Hyper Relay 起传，保持原有加密、接力和接收回执语义。其余在线目标继续使用 P2P。
+
 ---
 
 ## 1. 角色与职责边界

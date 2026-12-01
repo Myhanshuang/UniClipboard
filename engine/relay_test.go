@@ -1427,3 +1427,39 @@ func (m *memFileSource) Open(context.Context) (io.ReadCloser, engine.FileMeta, e
 	}
 	return f, engine.FileMeta{Size: m.size, Version: "v1"}, nil
 }
+
+func TestHybridRelayHubFileWithOnlineRecipient(t *testing.T) {
+	t.Setenv("UNIC_HUB_RELAY_FILES", "1")
+	ctx := context.Background()
+	srv := relayserver.New(relayserver.Config{MaxTransferBytes: 10 << 20})
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() { srv.Close(); ts.Close() })
+	a := startRelayTestEngine(t, "Hub", ts.URL, true, 10<<20, newToggleTransport())
+	b := startRelayTestEngine(t, "Phone", ts.URL, true, 10<<20, newToggleTransport())
+	_, id := pairAndConnect(t, a, b)
+	waitUntil(t, 5*time.Second, "connected relay recipient", func() bool {
+		ds, _ := a.ListDevices(ctx)
+		for _, d := range ds {
+			if d.ID == id && len(d.Bindings) > 0 && d.Bindings[0].Connection == engine.Connected && d.Bindings[0].RelayRouteReady {
+				return true
+			}
+		}
+		return false
+	})
+	data := make([]byte, 1<<20)
+	lease, err := a.ImportContent(ctx, engine.ContentInput{Files: []engine.FileInput{
+		{Name: "probe.bin", Size: int64(len(data)), Reader: bytes.NewReader(data)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.CommitContent(ctx, engine.CommitRequest{RequestID: "online-hub-file", LeaseID: lease.LeaseID, DeviceIDs: []engine.DeviceID{engine.DeviceID(id)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, "one relay delivery for online peer", func() bool {
+		op, err := a.GetOperation(ctx, out.OperationID)
+		return err == nil && op.Done() && len(op.Targets) == 1 && op.Targets[0].State == engine.TargetSent &&
+			op.Targets[0].TransportRoute == engine.RouteRelay && op.Targets[0].ReceiptStage == engine.ReceiptStageRelayStored
+	})
+}

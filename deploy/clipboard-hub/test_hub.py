@@ -66,6 +66,21 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotEqual(first, digest(b"abc", name="different.bin"))
         self.assertNotEqual(first, digest(b"abc", mime="text/plain"))
 
+    def test_online_peer_does_not_reupload_staged_file_every_tick(self):
+        self.db.execute("UPDATE jobs SET state='relay_stored',due=700")
+        peer = {"id": "receiver", "connected": True, "bindings": [
+            {"state": "authorized", "sync_enabled": True, "relay_route_ready": True}]}
+        with patch.object(hub.time, "time", return_value=100), patch.object(hub, "catalog"), \
+                patch.object(hub, "api", return_value={"peers": [peer]}), patch.object(hub, "deliver") as send:
+            hub.tick(self.db)
+            hub.tick(self.db)
+            send.assert_not_called()
+            peer["connected"] = False
+            hub.tick(self.db)
+            peer["connected"] = True
+            hub.tick(self.db)
+            send.assert_called_once()
+
     def test_staging_remains_pending(self):
         self.assertEqual(self.deliver("relay_stored"), ("relay_stored", 700))
 
@@ -76,7 +91,9 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.deliver("local_written"), ("local_written", 105))
 
     def test_lost_operation_after_restart_can_retry(self):
-        with patch.object(hub, "api", side_effect=hub.APIError(404, "not_found")):
-            hub.deliver(self.db, ("clip", "receiver", 0, "old-op"), 100)
-        self.assertEqual(self.db.execute("SELECT attempt,operation,state FROM jobs").fetchone(),
-                         (1, None, "retry"))
+        for status in (404, 410):
+            self.db.execute("UPDATE jobs SET attempt=0,operation='old-op',state='pending'")
+            with self.subTest(status=status), patch.object(hub, "api", side_effect=hub.APIError(status, "gone")):
+                hub.deliver(self.db, ("clip", "receiver", 0, "old-op"), 100)
+                self.assertEqual(self.db.execute("SELECT attempt,operation,state FROM jobs").fetchone(),
+                                 (1, None, "retry"))

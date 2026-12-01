@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"io"
+	"os"
 	"slices"
 	"sort"
 	"sync"
@@ -164,10 +165,19 @@ func (b *peerProcBackend) Submit(ctx context.Context, v backendView, h backendHo
 		targets = kept
 	}
 	liveSet := make(map[string]bool, len(targets))
-	for _, s := range targets {
-		liveSet[s.peerID] = true
+	preferRelay := hasFiles(v.set.c) && v.set.total >= 1<<20 && os.Getenv("UNIC_HUB_RELAY_FILES") == "1"
+	if !preferRelay {
+		for _, s := range targets {
+			liveSet[s.peerID] = true
+		}
 	}
 	relayPlans, relayErr := b.planRelayFallbacks(v, liveSet)
+	if preferRelay && len(relayPlans) > 0 {
+		for _, plan := range relayPlans {
+			liveSet[plan.peerID] = true
+		}
+		targets = slices.DeleteFunc(targets, func(s session) bool { return liveSet[s.peerID] })
+	}
 	if len(targets) == 0 && len(relayPlans) == 0 {
 		if relayErr != nil {
 			return false, relayErr

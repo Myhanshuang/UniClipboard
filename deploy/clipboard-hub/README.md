@@ -38,3 +38,24 @@ The worker scans remote-device history, excludes the original sender and ignores
     python3 -m unittest discover -s deploy/clipboard-hub
 
 Keep the profile, inbox, stored history and queue together when backing up; stop the two hub services for a consistent filesystem copy. Restarting or updating the independent relay does not require replacing the node's identity.
+
+### Direct connections through a cloud public IP or host VPN
+
+A hub can advertise extra reachable IPv4 addresses to stock Unic peers. From the checkout root, run
+`deploy/clipboard-hub/tailnet/build.sh /tmp/unicd-tailnet` and install the
+result alongside the upstream hub daemon. In a systemd drop-in for
+`unic-hub-node`, clear `ExecStart`, set it to the new daemon, and set
+the quoted environment assignment `UNIC_HUB_ENDPOINT_IPS=<public IPv4> <tailnet IPv4>`. Supply only addresses routed to this hub. A public address needs port-preserving UDP reachability; the optional VPN address comes from `tailscale ip -4`.
+Reload systemd and restart the hub node. Each extra candidate uses each
+embedded Tailcat stack's current UDP port. Devices on the same tailnet can
+use the host VPN route when permitted by their existing network policy.
+Other devices continue to negotiate their usual routes. Pairing and
+clipboard encryption still use the normal Unic protocol.
+
+Set `UNIC_HUB_RELAY_FILES=1` on the hub node to start file transfers of at
+least 1 MiB through Hyper Relay for recipients with a usable relay route and
+sufficient quota. Peers without an eligible relay route still use the direct
+path. Stock receivers can negotiate the usual verified handoff. If the hub
+and object store share a host, the hub's service may resolve its own HTTPS
+origin to its public origin IP to avoid a round trip through the external
+proxy. Keep the same hostname, trusted certificate and signed object URLs.

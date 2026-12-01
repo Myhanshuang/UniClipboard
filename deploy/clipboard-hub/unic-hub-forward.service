@@ -1,0 +1,20 @@
+[Unit]
+Description=Unic durable clipboard fan-out
+After=unic-hub-node.service
+Wants=unic-hub-node.service
+[Service]
+User=unic-hub
+Group=unic-hub
+StateDirectory=unic-hub
+StateDirectoryMode=0700
+Environment=UNIC_HOME=/var/lib/unic-hub/profile
+ExecStart=/usr/bin/python3 /srv/unic-hub/hub.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

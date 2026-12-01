@@ -1,0 +1,21 @@
+[Unit]
+Description=Unic trusted clipboard hub node
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=unic-hub
+Group=unic-hub
+StateDirectory=unic-hub
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/unic-hub UNIC_HOME=/var/lib/unic-hub/profile
+EnvironmentFile=-/etc/unic-hub-relay.env
+ExecStart=/srv/unic-hub/bin/unicd
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

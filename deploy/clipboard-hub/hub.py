@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Forward received Unic history through an unmodified daemon's local API."""
+import hashlib
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import time
+from urllib.parse import urlencode, quote
+
+HOME = Path(os.environ["UNIC_HOME"])
+SOCKET = os.environ.get("UNIC_SOCK", str(HOME / "unic.sock"))
+RETENTION = int(os.environ.get("HUB_RETENTION_DAYS", "7")) * 86400
+
+
+class UnixHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(SOCKET)
+
+
+class APIError(Exception):
+    def __init__(self, status, reason):
+        self.status = status
+        super().__init__(f"API {status}: {reason}")
+
+
+def api(path, data=None):
+    conn = UnixHTTP("unic", timeout=25)
+    try:
+        conn.request("GET" if data is None else "POST", "/v1/" + path,
+                     body=None if data is None else json.dumps(data),
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        result = json.load(response)
+        if response.status >= 400:
+            raise APIError(response.status, result.get("reason", "unknown"))
+        return result
+    finally:
+        conn.close()
+
+
+def catalog(db, now):
+    watermark = db.execute("SELECT coalesce(max(created),0) FROM items").fetchone()[0]
+    query = {"origin": "remote_device", "from": max(watermark - 1000, (now - RETENTION)*1000),
+             "limit": 100}
+    while True:
+        page = api("history?" + urlencode(query))
+        for item in page.get("items") or []:
+            if item["origin"] == "remote_device" and item.get("device_id"):
+                db.execute("INSERT OR IGNORE INTO items VALUES(?,?,?)",
+                           (item["id"], item["device_id"], item["created_at_ms"]))
+        if not page.get("next_cursor"):
+            break
+        query["cursor"] = page["next_cursor"]
+
+
+def target_enabled(peer):
+    return any(b.get("state") == "authorized" and b.get("sync_enabled")
+               for b in peer.get("bindings", []))
+
+
+def deliver(db, job, now):
+    item, peer, attempt, operation = job
+    key = (item, peer)
+    if not operation:
+        request = hashlib.sha256(f"{item}/{peer}/{attempt}".encode()).hexdigest()
+        result = api("submissions", {"request_id": request, "history_id": item,
+                                     "device_ids": [peer], "async": True})
+        operation = result.get("operation_id")
+        if not operation and result.get("phase") in ("processing", "accepted", "pending"):
+            return
+        if operation:
+            db.execute("UPDATE jobs SET operation=? WHERE item=? AND peer=?", (operation, *key))
+    if operation:
+        try:
+            result = api("operations/" + quote(operation, safe=""))
+        except APIError as error:
+            if error.status != 404:
+                raise
+            result = {}
+        target = next((t for t in result.get("targets", [])
+                       if (t.get("target_id") or t.get("peer_id")) == peer), {})
+        receipt = target.get("receipt_stage")
+        if (target.get("state") in ("sent", "discarded")
+                and receipt in ("remote_received", "remote_discarded")):
+            db.execute("UPDATE jobs SET state=? WHERE item=? AND peer=?", (receipt, *key))
+            return
+        if result and result.get("phase") not in ("failed", "completed", "succeeded"):
+            return
+    else:
+        receipt = None
+    delay = 600 if receipt == "relay_stored" else min(300, 5 * 2**min(attempt, 6))
+    db.execute("UPDATE jobs SET attempt=attempt+1,operation=NULL,due=?,state=? WHERE item=? AND peer=?",
+               (now+delay, receipt or "retry", *key))
+
+
+def tick(db):
+    now = int(time.time())
+    peers = {p["id"]: p for p in api("status").get("peers") or [] if target_enabled(p)}
+    with db:
+        db.execute("DELETE FROM items WHERE created < ?", ((now-RETENTION)*1000,))
+        catalog(db, now)
+        for peer in peers:
+            db.execute("""INSERT OR IGNORE INTO jobs(item,peer)
+                       SELECT id,? FROM items WHERE source != ?""", (peer, peer))
+    for peer, info in peers.items():
+        online = info.get("connected", False)
+        relay = any(b.get("relay_route_ready") for b in info.get("bindings", []))
+        if not online and not relay:
+            continue
+        rows = db.execute("""SELECT item,peer,attempt,operation FROM jobs JOIN items ON id=item
+                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded')
+                AND (due<=? OR (state='relay_stored' AND ?))
+                ORDER BY created,item LIMIT 1""", (peer, now, online)).fetchall()
+        for job in rows:
+            try:
+                with db:
+                    deliver(db, job, now)
+            except APIError as error:
+                logging.warning("delivery: %s", error)
+                with db:
+                    db.execute("UPDATE jobs SET due=?,attempt=attempt+1 WHERE item=? AND peer=?",
+                               (now+60, job[0], peer))
+
+
+def open_queue(path):
+    db = sqlite3.connect(path)
+    db.executescript("""
+      PRAGMA journal_mode=WAL;
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,source TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS jobs(item TEXT REFERENCES items(id) ON DELETE CASCADE,
+        peer TEXT,attempt INTEGER DEFAULT 0,operation TEXT,due INTEGER DEFAULT 0,
+        state TEXT DEFAULT 'pending',PRIMARY KEY(item,peer));
+    """)
+    return db
+
+
+def main():
+    os.umask(0o077)
+    if RETENTION <= 0:
+        raise ValueError("HUB_RETENTION_DAYS must be positive")
+    db = open_queue(HOME / "hub.sqlite")
+    while True:
+        try:
+            tick(db)
+        except (OSError, http.client.HTTPException, APIError) as error:
+            logging.warning("hub tick: %s", type(error).__name__)
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

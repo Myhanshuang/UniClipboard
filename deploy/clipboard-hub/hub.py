@@ -208,7 +208,7 @@ def tick(db):
         if not online and not relay:
             continue
         rows = db.execute("""SELECT item,peer,attempt,operation FROM jobs JOIN items ON id=item
-                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded')
+                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded','user_confirmed')
                 AND (due<=? OR (state='relay_stored' AND ?))
                 ORDER BY created,item LIMIT 1""", (peer, now, reconnected)).fetchall()
         for job in rows:

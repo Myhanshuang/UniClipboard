@@ -66,6 +66,15 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotEqual(first, digest(b"abc", name="different.bin"))
         self.assertNotEqual(first, digest(b"abc", mime="text/plain"))
 
+    def test_confirmed_by_recipient_is_not_replayed(self):
+        self.db.execute("UPDATE jobs SET state='user_confirmed'")
+        peer = {"id": "receiver", "connected": True, "bindings": [
+            {"state": "authorized", "sync_enabled": True}]}
+        with patch.object(hub.time, "time", return_value=100), patch.object(hub, "catalog"), \
+                patch.object(hub, "api", return_value={"peers": [peer]}), patch.object(hub, "deliver") as send:
+            hub.tick(self.db)
+            send.assert_not_called()
+
     def test_online_peer_does_not_reupload_staged_file_every_tick(self):
         self.db.execute("UPDATE jobs SET state='relay_stored',due=700")
         peer = {"id": "receiver", "connected": True, "bindings": [

@@ -14,6 +14,7 @@ from urllib.parse import urlencode, quote
 HOME = Path(os.environ["UNIC_HOME"])
 SOCKET = os.environ.get("UNIC_SOCK", str(HOME / "unic.sock"))
 RETENTION = int(os.environ.get("HUB_RETENTION_DAYS", "7")) * 86400
+DEDUP = os.environ.get("HUB_HISTORY_DEDUP", "0") == "1"
 
 
 class UnixHTTP(http.client.HTTPConnection):
@@ -29,14 +30,14 @@ class APIError(Exception):
         super().__init__(f"API {status}: {reason}")
 
 
-def api(path, data=None):
+def api(path, data=None, method=None):
     conn = UnixHTTP("unic", timeout=25)
     try:
-        conn.request("GET" if data is None else "POST", "/v1/" + path,
+        conn.request(method or ("GET" if data is None else "POST"), "/v1/" + path,
                      body=None if data is None else json.dumps(data),
                      headers={"Content-Type": "application/json"})
         response = conn.getresponse()
-        result = json.load(response)
+        result = json.loads(response.read() or b"{}")
         if response.status >= 400:
             raise APIError(response.status, result.get("reason", "unknown"))
         return result
@@ -59,6 +60,88 @@ def catalog(db, now):
         query["cursor"] = page["next_cursor"]
 
 
+def fingerprint(item):
+    """Hash each representation with its type and file name, without buffering files."""
+    parts = []
+    for index, part in enumerate(item["parts"]):
+        conn = UnixHTTP("unic", timeout=25)
+        try:
+            conn.request("GET", f"/v1/history/{item['id']}/content?part={index}")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise APIError(response.status, "content unavailable")
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := response.read(256 * 1024):
+                size += len(chunk)
+                digest.update(chunk)
+            if size != part["size"]:
+                raise OSError("incomplete history content")
+            parts.append([part["kind"], part.get("mime"), response.getheader("Content-Disposition"),
+                          size, digest.hexdigest()])
+        finally:
+            conn.close()
+    return hashlib.sha256(json.dumps([item["kind"], parts]).encode()).hexdigest()
+
+
+def compact_history(db, now):
+    page = api("history?limit=200")
+    revision = page["revision"]
+    if db.execute("SELECT 1 FROM compact_revision WHERE revision=?", (revision,)).fetchone():
+        return
+    records = []
+    while True:
+        records.extend(page.get("items") or [])
+        if not page.get("next_cursor"):
+            break
+        page = api("history?" + urlencode({"limit": 200, "cursor": page["next_cursor"]}))
+        if page["revision"] != revision:
+            return
+
+    # The list is newest first. Fan-out submissions can create explicit records:
+    # a retry of yesterday's delivery must never promote it above today's copy.
+    records.sort(key=lambda row: row["origin"] == "explicit")
+    live_ids = {item["id"] for item in records}
+    with db:
+        stale = [(ident,) for ident, in db.execute("SELECT id FROM fingerprints") if ident not in live_ids]
+        db.executemany("DELETE FROM fingerprints WHERE id=?", stale)
+    keep = {}
+    for item in records:
+        if (not item["parts"] or item["kind"] == "directory_reference"
+                or not all(part["available"] for part in item["parts"])):
+            continue
+        ident = item["id"]
+        row = db.execute("SELECT digest FROM fingerprints WHERE id=?", (ident,)).fetchone()
+        digest = row[0] if row else fingerprint(item)
+        if not row:
+            with db:
+                db.execute("INSERT INTO fingerprints VALUES(?,?)", (ident, digest))
+        key = (digest, item["expires_at_ms"])
+        if key not in keep:
+            keep[key] = item
+            continue
+        newest = keep[key]
+        tags = sorted(set(item.get("tags") or []) | set(newest.get("tags") or []))
+        if tags != sorted(newest.get("tags") or []):
+            newest = api("history/" + newest["id"], {"tags": tags, "revision": newest["revision"]},
+                         method="PATCH")
+            keep[key] = newest
+        with db:
+            # Commit the event and its replacement before deleting the payload.
+            if item["origin"] == "remote_device" and item["created_at_ms"] >= (now-RETENTION)*1000:
+                db.execute("INSERT OR IGNORE INTO items VALUES(?,?,?)",
+                           (ident, item["device_id"], item["created_at_ms"]))
+            db.execute("UPDATE payloads SET current=? WHERE current=?", (newest["id"], ident))
+            db.execute("INSERT OR REPLACE INTO payloads SELECT id,? FROM items WHERE id=?",
+                       (newest["id"], ident))
+        api(f"history/{ident}?revision={item['revision']}", method="DELETE")
+        with db:
+            db.execute("DELETE FROM fingerprints WHERE id=?", (ident,))
+    with db:
+        db.execute("DELETE FROM compact_revision")
+        db.execute("INSERT INTO compact_revision VALUES(?)", (revision,))
+
+
 def target_enabled(peer):
     return any(b.get("state") == "authorized" and b.get("sync_enabled")
                for b in peer.get("bindings", []))
@@ -69,7 +152,8 @@ def deliver(db, job, now):
     key = (item, peer)
     if not operation:
         request = hashlib.sha256(f"{item}/{peer}/{attempt}".encode()).hexdigest()
-        result = api("submissions", {"request_id": request, "history_id": item,
+        alias = db.execute("SELECT current FROM payloads WHERE event=?", (item,)).fetchone()
+        result = api("submissions", {"request_id": request, "history_id": alias[0] if alias else item,
                                      "device_ids": [peer], "async": True})
         operation = result.get("operation_id")
         if not operation and result.get("phase") in ("processing", "accepted", "pending"):
@@ -108,6 +192,11 @@ def tick(db):
         for peer in peers:
             db.execute("""INSERT OR IGNORE INTO jobs(item,peer)
                        SELECT id,? FROM items WHERE source != ?""", (peer, peer))
+    if DEDUP:
+        try:
+            compact_history(db, now)
+        except (OSError, http.client.HTTPException, APIError) as error:
+            logging.warning("history compaction: %s", type(error).__name__)
     for peer, info in peers.items():
         online = info.get("connected", False)
         relay = any(b.get("relay_route_ready") for b in info.get("bindings", []))
@@ -134,6 +223,9 @@ def open_queue(path):
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,source TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS fingerprints(id TEXT PRIMARY KEY,digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS compact_revision(revision INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS payloads(event TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,current TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs(item TEXT REFERENCES items(id) ON DELETE CASCADE,
         peer TEXT,attempt INTEGER DEFAULT 0,operation TEXT,due INTEGER DEFAULT 0,
         state TEXT DEFAULT 'pending',PRIMARY KEY(item,peer));

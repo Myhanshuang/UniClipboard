@@ -12,7 +12,7 @@ Install both .service files in /etc/systemd/system. After daemon-reload, enable 
 
 ### Huawei retention settings
 
-Run from this directory after starting the hub node to apply the Huawei deployment's 30-day replay window and disable automatic history cleanup on the hub:
+Run from this directory after starting the hub node to apply the Huawei deployment's 30-day replay window, enable history deduplication and disable automatic history cleanup on the hub:
 
     sudo -u unic-hub env HOME=/var/lib/unic-hub UNIC_HOME=/var/lib/unic-hub/profile /srv/unic-hub/bin/unic config set history.auto_cleanup false
     sudo install -Dm644 unic-hub-forward.service.d/30-retention.conf /etc/systemd/system/unic-hub-forward.service.d/30-retention.conf
@@ -28,6 +28,8 @@ For optional encrypted staging, set sync.relay.url and sync.relay.enabled on the
 ## Storage and delivery
 
 The daemon owns the content and its normal history and file-cache policies. The hub SQLite database contains item and device identifiers and delivery states only. The default fan-out window is seven days (HUB_RETENTION_DAYS); an approved new peer can receive retained entries from this window. Configure upstream history and file-cache limits for the desired backlog. Expired, evicted or manually deleted source content cannot be replayed.
+
+Set `HUB_HISTORY_DEDUP=1` on the forwarding service to compact existing and incoming hub history. The default is off. The worker keeps the newest copy, merges tags, and compares ordered formats, file names and exact bytes. It skips unavailable content and live directory references, and preserves distinct expiry times. Fan-out submissions do not promote old content. Each receive event still has its own delivery jobs and can replay from the retained copy. Switching the setting off stops further compaction. Restart the forwarding service after changing it. Compaction deletes redundant native history rows; back up the hub profile before first enabling it.
 
 The worker scans remote-device history, excludes the original sender and ignores explicit forwards. It submits each delivery to one peer by history ID. A recorded request ID is derived from item, destination and retry number. The worker resumes outstanding operations after restart and retries failed attempts with backoff. Source history and unfinished jobs survive relay restarts. Only a verified remote receipt ends normal retries. A receiver discard is recorded separately. A relay storage receipt schedules a retry after ten minutes or on reconnect. Multiple deliveries are possible if a remote acknowledgement is lost; this is at-least-once delivery while both content and queue are retained. Relays, OS background policies and client settings still affect latency.
 

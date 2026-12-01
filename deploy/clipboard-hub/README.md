@@ -10,6 +10,15 @@ Install matching upstream Linux binaries as /srv/unic-hub/bin/unic and unicd, co
 
 Install both .service files in /etc/systemd/system. After daemon-reload, enable and start unic-hub-node. For administration run unic with UNIC_HOME=/var/lib/unic-hub/profile as the service user. Enable sync with 'unic config set sync.enabled true'. Set sync.introductions to false to suppress recommendations to pair spokes with each other. Enable and start unic-hub-forward. The forwarding service uses Python 3 and SQLite from the standard library. The upstream Unix socket stays private.
 
+### Huawei retention settings
+
+Run from this directory after starting the hub node to apply the Huawei deployment's 30-day replay window and disable automatic history cleanup on the hub:
+
+    sudo -u unic-hub env HOME=/var/lib/unic-hub UNIC_HOME=/var/lib/unic-hub/profile /srv/unic-hub/bin/unic config set history.auto_cleanup false
+    sudo install -Dm644 unic-hub-forward.service.d/30-retention.conf /etc/systemd/system/unic-hub-forward.service.d/30-retention.conf
+    sudo systemctl daemon-reload
+    sudo systemctl restart unic-hub-forward
+
 ## Pairing and relay
 
 Run 'unic device add' on the hub, enter its one-time code on the client, compare fingerprints and approve on both devices. Repeat once for each client. Existing client-to-client pairings are independent. After confirming delivery through the hub, pause their direct bindings to avoid receiving the same item via two routes.

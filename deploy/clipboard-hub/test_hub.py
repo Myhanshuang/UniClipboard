@@ -90,6 +90,26 @@ class DeliveryTests(unittest.TestCase):
             hub.tick(self.db)
             send.assert_called_once()
 
+    def test_latest_twenty_wait_for_head_across_new_arrivals(self):
+        def add(n):
+            self.db.execute("INSERT INTO items VALUES(?,?,?)", (str(n), "sender", 2000+n))
+        for n in range(25):
+            add(n)
+        peer = {"id": "receiver", "connected": True, "bindings": [
+            {"state": "authorized", "sync_enabled": True}]}
+        with patch.object(hub.time, "time", return_value=100), patch.object(hub, "catalog"), \
+                patch.object(hub, "api", return_value={"peers": [peer]}), patch.object(hub, "deliver") as send:
+            hub.tick(self.db)
+            self.assertEqual(send.call_args.args[1][0], "5")
+            self.db.execute("UPDATE jobs SET state='relay_stored',due=700 WHERE item='5'")
+            add(25)
+            hub.tick(self.db)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM jobs WHERE state!='superseded'").fetchone()[0], 20)
+            self.db.execute("UPDATE jobs SET state='remote_received' WHERE item='5'")
+            hub.tick(self.db)
+            self.assertEqual(send.call_args.args[1][0], "7")
+
     def test_staging_remains_pending(self):
         self.assertEqual(self.deliver("relay_stored"), ("relay_stored", 700))
 

@@ -192,6 +192,15 @@ def tick(db):
         for peer in peers:
             db.execute("""INSERT OR IGNORE INTO jobs(item,peer)
                        SELECT id,? FROM items WHERE source != ?""", (peer, peer))
+        # Keep the outstanding head until its receipt, even if newer copies arrive.
+        # Terminal rows are retained so cataloguing cannot resurrect evicted jobs.
+        db.execute("""WITH ranked AS (
+            SELECT item,peer,row_number() OVER (PARTITION BY peer
+                ORDER BY (h.item IS NOT NULL) DESC,created DESC,j.item DESC) AS pos
+            FROM jobs j JOIN items ON id=j.item LEFT JOIN heads h USING(peer,item)
+            WHERE state NOT IN ('remote_received','remote_discarded','user_confirmed','superseded')
+        ) UPDATE jobs SET state='superseded' WHERE (item,peer) IN
+            (SELECT item,peer FROM ranked WHERE pos>20)""")
     if DEDUP:
         try:
             compact_history(db, now)
@@ -207,11 +216,15 @@ def tick(db):
                 db.execute("INSERT OR REPLACE INTO peer_presence VALUES(?,?)", (peer, int(online)))
         if not online and not relay:
             continue
-        rows = db.execute("""SELECT item,peer,attempt,operation FROM jobs JOIN items ON id=item
-                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded','user_confirmed')
-                AND (due<=? OR (state='relay_stored' AND ?))
-                ORDER BY created,item LIMIT 1""", (peer, now, reconnected)).fetchall()
-        for job in rows:
+        rows = db.execute("""SELECT item,peer,attempt,operation,due,state FROM jobs JOIN items ON id=item
+                LEFT JOIN heads h USING(peer,item)
+                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded','user_confirmed','superseded')
+                ORDER BY (h.item IS NOT NULL) DESC,created,item LIMIT 1""", (peer,)).fetchall()
+        for *job, due, state in rows:
+            if due > now and not (state == "relay_stored" and reconnected):
+                continue
+            with db:
+                db.execute("INSERT OR REPLACE INTO heads(peer,item) VALUES(?,?)", (peer, job[0]))
             try:
                 with db:
                     deliver(db, job, now)
@@ -228,6 +241,7 @@ def open_queue(path):
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,source TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS heads(peer TEXT PRIMARY KEY,item TEXT REFERENCES items(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS peer_presence(peer TEXT PRIMARY KEY,online INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS fingerprints(id TEXT PRIMARY KEY,digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS compact_revision(revision INTEGER PRIMARY KEY);

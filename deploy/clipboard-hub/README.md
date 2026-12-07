@@ -59,3 +59,10 @@ path. Stock receivers can negotiate the usual verified handoff. If the hub
 and object store share a host, the hub's service may resolve its own HTTPS
 origin to its public origin IP to avoid a round trip through the external
 proxy. Keep the same hostname, trusted certificate and signed object URLs.
+
+For a hub colocated with the HTTPS relay and object proxy, the hub service
+can instead resolve the shared hostname to loopback in its own namespace.
+Set `UNIC_HUB_LOCAL_RELAY_ORIGIN` to that exact HTTPS relay origin on the hub
+service. The storage client then permits loopback resolution for the
+configured hostname and port while still validating HTTPS and object URLs.
+Clients continue using the public domain.

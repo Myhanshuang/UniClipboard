@@ -76,6 +76,9 @@ type Config struct {
 	StorageClient        *http.Client
 	Logger               *slog.Logger
 	AllowLoopbackStorage bool
+	// AllowLocalOriginStorage permits loopback resolution only for the configured
+	// HTTPS relay's own host and port, for a colocated reverse proxy.
+	AllowLocalOriginStorage bool
 	// DisableInline suppresses ?inline=1, Accept: application/octet-stream,
 	// and inline capability negotiation (used to test legacy client interoperability).
 	DisableInline bool
@@ -97,6 +100,7 @@ type Client struct {
 	accessKeyProvider func() (string, bool)
 	onAuthFailure     func(context.Context, string) bool
 	allowLoopback     bool
+	localStorageAddr  string
 	disableInline     bool
 	httpCli           *http.Client
 	sseCli            *http.Client
@@ -145,6 +149,16 @@ func New(cfg Config) (*Client, error) {
 		storageOverride:   cfg.StorageClient,
 		logger:            cfg.Logger,
 		now:               now,
+	}
+	if cfg.AllowLocalOriginStorage {
+		u, err := url.Parse(origin)
+		if err == nil && u.Scheme == "https" {
+			port := u.Port()
+			if port == "" {
+				port = "443"
+			}
+			c.localStorageAddr = net.JoinHostPort(u.Hostname(), port)
+		}
 	}
 	if cfg.DisableInline {
 		c.inlineCap = inlineCapDisabled
@@ -680,7 +694,7 @@ func (c *Client) validateStorageURL(rawURL string) (*url.URL, error) {
 	return u, nil
 }
 
-func safeStorageDialContext(allowLoopback bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func safeStorageDialContext(allowLoopback bool, localStorageAddr string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -704,9 +718,10 @@ func safeStorageDialContext(allowLoopback bool) func(ctx context.Context, networ
 			}
 			return nil, &Error{Code: "unavailable", diagnosticCode: code}
 		}
+		allowResolvedLoopback := allowLoopback || strings.EqualFold(addr, localStorageAddr)
 		var allowed []netip.Addr
 		for _, ip := range ips {
-			if !isAllowedStorageIP(ip, allowLoopback) {
+			if !isAllowedStorageIP(ip, allowResolvedLoopback) {
 				return nil, blockedStorageAddress(ip)
 			}
 			allowed = append(allowed, ip.Unmap())
@@ -752,7 +767,7 @@ func (c *Client) newStorageHTTPClient(useProxy bool) *http.Client {
 		tr.Proxy = http.ProxyFromEnvironment
 	} else {
 		tr.Proxy = nil
-		tr.DialContext = safeStorageDialContext(c.allowLoopback)
+		tr.DialContext = safeStorageDialContext(c.allowLoopback, c.localStorageAddr)
 	}
 	return &http.Client{
 		Timeout:   defaultStorageTimeout,

@@ -160,6 +160,7 @@ def deliver(db, job, now):
             return
         if operation:
             db.execute("UPDATE jobs SET operation=? WHERE item=? AND peer=?", (operation, *key))
+    stale_route = False
     if operation:
         try:
             result = api("operations/" + quote(operation, safe=""))
@@ -176,9 +177,22 @@ def deliver(db, job, now):
             return
         if result and result.get("phase") not in ("failed", "completed", "succeeded"):
             return
+        if (receipt == "local_written" and target.get("transport_route") == "p2p"
+                and (target.get("error") or {}).get("code") == "timeout"):
+            # The sender wrote the body but the session stopped answering.
+            # Probe only this peer so Unic can retire the stale session.
+            try:
+                status = api("devices/refresh", {"device_id": peer})
+                info = next((p for p in status.get("peers") or [] if p["id"] == peer), {})
+                stale_route = not info.get("connected") and any(
+                    b.get("relay_route_ready") for b in info.get("bindings", []))
+            except (OSError, http.client.HTTPException, APIError) as error:
+                logging.warning("device refresh: %s", type(error).__name__)
     else:
         receipt = None
     delay = 600 if receipt == "relay_stored" else min(300, 5 * 2**min(attempt, 6))
+    if stale_route:
+        delay = 0
     db.execute("UPDATE jobs SET attempt=attempt+1,operation=NULL,due=?,state=? WHERE item=? AND peer=?",
                (now+delay, receipt or "retry", *key))
 

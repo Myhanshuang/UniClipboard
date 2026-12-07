@@ -119,6 +119,18 @@ class DeliveryTests(unittest.TestCase):
     def test_local_write_is_not_recipient_confirmation(self):
         self.assertEqual(self.deliver("local_written"), ("local_written", 105))
 
+    def test_p2p_receipt_timeout_probes_only_affected_peer(self):
+        operation = {"phase": "completed", "targets": [{
+            "target_id": "receiver", "state": "failed", "receipt_stage": "local_written",
+            "transport_route": "p2p", "error": {"code": "timeout"}}]}
+        for connected, due in ((False, 100), (True, 105)):
+            status = {"peers": [{"id": "receiver", "connected": connected,
+                                 "bindings": [{"relay_route_ready": True}]}]}
+            with self.subTest(connected=connected), patch.object(hub, "api", side_effect=[operation, status]) as api:
+                hub.deliver(self.db, ("clip", "receiver", 0, "op"), 100)
+            self.assertEqual(api.call_args.args, ("devices/refresh", {"device_id": "receiver"}))
+            self.assertEqual(self.db.execute("SELECT state,due FROM jobs").fetchone(), ("local_written", due))
+
     def test_lost_operation_after_restart_can_retry(self):
         for status in (404, 410):
             self.db.execute("UPDATE jobs SET attempt=0,operation='old-op',state='pending'")

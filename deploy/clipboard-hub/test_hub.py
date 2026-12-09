@@ -1,5 +1,8 @@
 import io
+import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -88,7 +91,7 @@ class DeliveryTests(unittest.TestCase):
             hub.tick(self.db)
             peer["connected"] = True
             hub.tick(self.db)
-            send.assert_called_once()
+            send.assert_not_called()
 
     def test_latest_twenty_wait_for_head_across_new_arrivals(self):
         def add(n):
@@ -109,6 +112,33 @@ class DeliveryTests(unittest.TestCase):
             self.db.execute("UPDATE jobs SET state='remote_received' WHERE item='5'")
             hub.tick(self.db)
             self.assertEqual(send.call_args.args[1][0], "7")
+
+    def test_retries_change_operation_request_but_keep_wire_id(self):
+        with patch.object(hub, "api", return_value={"phase": "pending"}) as api:
+            hub.deliver(self.db, ("clip", "receiver", 0, None), 100)
+            hub.deliver(self.db, ("clip", "receiver", 1, None), 110)
+        first, second = [call.args[1]["request_id"] for call in api.call_args_list]
+        ident = hub.transfer_id("clip", "receiver")
+        self.assertEqual((first, second), (f"hub-{ident}-0", f"hub-{ident}-1"))
+
+    def test_relay_ack_requires_accepted_post_and_matching_mailbox(self):
+        ident = hub.transfer_id("clip", "receiver")
+        uri = f"/v1/relay/mailboxes/recipient/transfers/{ident}/ack"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "receipts.log"
+            def entry(status, method):
+                return json.dumps({"ts": 100, "status": status, "request": {"method": method, "uri": uri}})
+            log.write_text(entry(401, "POST") + "\n" + entry(204, "DELETE") + "\n" + entry(204, "POST"))
+            hub.ingest_relay_receipts(self.db, log, 120)
+            self.assertFalse(hub.settle_relay_receipt(self.db, "clip", "receiver", "recipient"))
+            log.rename(Path(directory) / "receipts-rotated.log")
+            with (Path(directory) / "receipts-rotated.log").open("a") as stream:
+                stream.write("\n")
+            log.touch()
+            hub.ingest_relay_receipts(self.db, log, 121)
+        self.assertFalse(hub.settle_relay_receipt(self.db, "clip", "receiver", "wrong"))
+        self.assertTrue(hub.settle_relay_receipt(self.db, "clip", "receiver", "recipient"))
+        self.assertEqual(self.db.execute("SELECT state FROM jobs").fetchone()[0], "relay_acknowledged")
 
     def test_staging_remains_pending(self):
         self.assertEqual(self.deliver("relay_stored"), ("relay_stored", 700))

@@ -5,16 +5,20 @@ import http.client
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import socket
 import sqlite3
 import time
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, quote, urlsplit
 
 HOME = Path(os.environ["UNIC_HOME"])
 SOCKET = os.environ.get("UNIC_SOCK", str(HOME / "unic.sock"))
 RETENTION = int(os.environ.get("HUB_RETENTION_DAYS", "7")) * 86400
 DEDUP = os.environ.get("HUB_HISTORY_DEDUP", "0") == "1"
+RECEIPT_LOG = os.environ.get("HUB_RELAY_RECEIPT_LOG")
+ACK_PATH = re.compile(r"/v1/relay/mailboxes/([A-Za-z0-9_-]+)/transfers/([a-f0-9]{16,64})/ack")
+TERMINAL_STATES = "'remote_received','remote_discarded','relay_acknowledged','user_confirmed','superseded'"
 
 
 class UnixHTTP(http.client.HTTPConnection):
@@ -147,11 +151,62 @@ def target_enabled(peer):
                for b in peer.get("bindings", []))
 
 
+def transfer_id(item, peer):
+    return hashlib.sha256(f"{item}/{peer}".encode()).hexdigest()[:32]
+
+
+def ingest_relay_receipts(db, log_path, now):
+    """Consume the local proxy's access log, written after Hyper verifies the owner ACK."""
+    log = Path(log_path)
+    with db:
+        for path in sorted(log.parent.glob(log.stem + "*" + log.suffix)):
+            try:
+                stream = path.open("rb")
+            except FileNotFoundError:  # log rotation
+                continue
+            with stream:
+                stat = os.fstat(stream.fileno())
+                identity = stat.st_dev, stat.st_ino
+                previous = db.execute("SELECT offset FROM receipt_offsets WHERE dev=? AND inode=?", identity).fetchone()
+                if previous and previous[0] <= stat.st_size:
+                    stream.seek(previous[0])
+                for _ in range(10000):
+                    offset = stream.tell()
+                    line = stream.readline()
+                    if not line.endswith(b"\n"):
+                        stream.seek(offset)
+                        break
+                    try:
+                        event = json.loads(line)
+                        request = event.get("request", {})
+                        if event.get("status") != 204 or request.get("method") != "POST":
+                            continue
+                        match = ACK_PATH.fullmatch(urlsplit(request.get("uri", "")).path)
+                        stamp = int(event.get("ts", 0))
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if match and now - RETENTION <= stamp <= now + 60:
+                        db.execute("INSERT OR IGNORE INTO relay_receipts VALUES(?,?,?)", (*match.groups(), stamp))
+                db.execute("INSERT OR REPLACE INTO receipt_offsets VALUES(?,?,?,?)", (*identity, stream.tell(), now))
+        db.execute("DELETE FROM relay_receipts WHERE received<?", (now-RETENTION,))
+        db.execute("DELETE FROM receipt_offsets WHERE seen<?", (now-RETENTION,))
+
+
+def settle_relay_receipt(db, item, peer, mailbox):
+    if mailbox and db.execute("SELECT 1 FROM relay_receipts WHERE mailbox=? AND transfer=?",
+                              (mailbox, transfer_id(item, peer))).fetchone():
+        with db:
+            db.execute("UPDATE jobs SET state='relay_acknowledged',operation=NULL,due=0 WHERE item=? AND peer=?",
+                       (item, peer))
+        return True
+    return False
+
+
 def deliver(db, job, now):
     item, peer, attempt, operation = job
     key = (item, peer)
     if not operation:
-        request = hashlib.sha256(f"{item}/{peer}/{attempt}".encode()).hexdigest()
+        request = f"hub-{transfer_id(item, peer)}-{attempt}"
         alias = db.execute("SELECT current FROM payloads WHERE event=?", (item,)).fetchone()
         result = api("submissions", {"request_id": request, "history_id": alias[0] if alias else item,
                                      "device_ids": [peer], "async": True})
@@ -199,6 +254,11 @@ def deliver(db, job, now):
 
 def tick(db):
     now = int(time.time())
+    mailboxes = {}
+    if RECEIPT_LOG:
+        ingest_relay_receipts(db, RECEIPT_LOG, now)
+        with sqlite3.connect(f"file:{HOME / 'unic.db'}?mode=ro", uri=True) as node:
+            mailboxes = dict(node.execute("SELECT device_id,mailbox_id FROM device_relay_routes"))
     peers = {p["id"]: p for p in api("status").get("peers") or [] if target_enabled(p)}
     with db:
         db.execute("DELETE FROM items WHERE created < ?", ((now-RETENTION)*1000,))
@@ -208,11 +268,11 @@ def tick(db):
                        SELECT id,? FROM items WHERE source != ?""", (peer, peer))
         # Keep the outstanding head until its receipt, even if newer copies arrive.
         # Terminal rows are retained so cataloguing cannot resurrect evicted jobs.
-        db.execute("""WITH ranked AS (
+        db.execute(f"""WITH ranked AS (
             SELECT item,peer,row_number() OVER (PARTITION BY peer
                 ORDER BY (h.item IS NOT NULL) DESC,created DESC,j.item DESC) AS pos
             FROM jobs j JOIN items ON id=j.item LEFT JOIN heads h USING(peer,item)
-            WHERE state NOT IN ('remote_received','remote_discarded','user_confirmed','superseded')
+            WHERE state NOT IN ({TERMINAL_STATES})
         ) UPDATE jobs SET state='superseded' WHERE (item,peer) IN
             (SELECT item,peer FROM ranked WHERE pos>20)""")
     if DEDUP:
@@ -223,19 +283,14 @@ def tick(db):
     for peer, info in peers.items():
         online = info.get("connected", False)
         relay = any(b.get("relay_route_ready") for b in info.get("bindings", []))
-        previous = db.execute("SELECT online FROM peer_presence WHERE peer=?", (peer,)).fetchone()
-        reconnected = previous == (0,) and online
-        if previous != (int(online),):
-            with db:
-                db.execute("INSERT OR REPLACE INTO peer_presence VALUES(?,?)", (peer, int(online)))
-        if not online and not relay:
-            continue
-        rows = db.execute("""SELECT item,peer,attempt,operation,due,state FROM jobs JOIN items ON id=item
+        rows = db.execute(f"""SELECT item,peer,attempt,operation,due FROM jobs JOIN items ON id=item
                 LEFT JOIN heads h USING(peer,item)
-                WHERE peer=? AND state NOT IN ('remote_received','remote_discarded','user_confirmed','superseded')
+                WHERE peer=? AND state NOT IN ({TERMINAL_STATES})
                 ORDER BY (h.item IS NOT NULL) DESC,created,item LIMIT 1""", (peer,)).fetchall()
-        for *job, due, state in rows:
-            if due > now and not (state == "relay_stored" and reconnected):
+        for *job, due in rows:
+            if settle_relay_receipt(db, job[0], peer, mailboxes.get(peer)):
+                continue
+            if due > now or not (online or relay):
                 continue
             with db:
                 db.execute("INSERT OR REPLACE INTO heads(peer,item) VALUES(?,?)", (peer, job[0]))
@@ -256,7 +311,8 @@ def open_queue(path):
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,source TEXT NOT NULL,created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS heads(peer TEXT PRIMARY KEY,item TEXT REFERENCES items(id) ON DELETE CASCADE);
-      CREATE TABLE IF NOT EXISTS peer_presence(peer TEXT PRIMARY KEY,online INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS relay_receipts(mailbox TEXT,transfer TEXT,received INTEGER NOT NULL,PRIMARY KEY(mailbox,transfer));
+      CREATE TABLE IF NOT EXISTS receipt_offsets(dev INTEGER,inode INTEGER,offset INTEGER,seen INTEGER,PRIMARY KEY(dev,inode));
       CREATE TABLE IF NOT EXISTS fingerprints(id TEXT PRIMARY KEY,digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS compact_revision(revision INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS payloads(event TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,current TEXT NOT NULL);

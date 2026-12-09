@@ -3,7 +3,10 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/uniclipboard/unic/internal/directory"
@@ -297,6 +300,11 @@ func (e *Engine) dispatchProcessed(ctx context.Context, req SubmitRequest, hash 
 	cs.mu.Unlock()
 	host := &dispatchHost{e: e, req: req, hash: hash, c: c}
 	transfer, tsMs := wire.NewID(), time.Now().UnixMilli()
+	if os.Getenv("UNIC_HUB_STABLE_TRANSFER_IDS") == "1" && req.Origin == OriginExplicit && len(req.DeviceIDs) == 1 {
+		if id := hubTransferID(req.RequestID); id != "" {
+			transfer = id
+		}
+	}
 	dispatchTrace := e.inheritTrace(context.Background(), ctx)
 	manual := req.Origin == OriginExplicit
 	files := hasFiles(c)
@@ -362,6 +370,22 @@ func (e *Engine) dispatchProcessed(ctx context.Context, req SubmitRequest, hash 
 		cs.unref(c) // nothing took the reference over
 	}
 	return e.aggregate(host, results)
+}
+
+// The hub submits a new operation on retry but keeps the wire ID for receiver deduplication.
+func hubTransferID(request RequestID) string {
+	suffix, ok := strings.CutPrefix(string(request), "hub-")
+	if !ok {
+		return ""
+	}
+	id, attempt, ok := strings.Cut(suffix, "-")
+	if !ok || len(id) != 32 || len(attempt) == 0 || strings.Trim(attempt, "0123456789") != "" {
+		return ""
+	}
+	if _, err := hex.DecodeString(id); err != nil || strings.ToLower(id) != id {
+		return ""
+	}
+	return id
 }
 
 func (e *Engine) aggregate(h *dispatchHost, results []BackendSubmissionResult) (OperationID, SyncDisposition, []BackendSubmissionResult, *Error, *Error) {

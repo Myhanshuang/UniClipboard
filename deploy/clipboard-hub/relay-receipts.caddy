@@ -1,0 +1,29 @@
+# Import inside the dedicated Hyper Relay site. Hyper authenticates the ACK.
+@not_hub_receipt {
+	not {
+		method POST
+		path_regexp hub_receipt "^/v1/relay/mailboxes/[A-Za-z0-9_-]+/transfers/[a-f0-9]{16,64}/ack$"
+	}
+}
+log_skip @not_hub_receipt
+log {
+	output file /var/log/caddy/unic-hub/receipts.log {
+		mode 0640
+		roll_size 10MiB
+		roll_keep 12
+		roll_keep_for 744h
+		roll_uncompressed
+	}
+	format filter {
+		fields {
+			request>headers delete
+			request>uri regexp "[?].*$" ""
+			request>remote_ip delete
+			request>client_ip delete
+			request>remote_port delete
+			request>tls delete
+			resp_headers delete
+			user_id delete
+		}
+	}
+}
